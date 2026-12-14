@@ -2,11 +2,13 @@ import { config, mediaUrl } from "../config";
 import { buildReflectionPrompt, chooseReflectionText } from "../domain/reflection";
 import type { AppDependencies } from "../ports";
 import type { AcceptedPhoto } from "../services/photoUpload";
+import type { AcceptedVoice } from "../services/voiceUpload";
 import { traced } from "../sentry";
 import type { MemoryCard, MemoryRecord } from "../types";
 
 export interface MemoryRequest {
   photo: AcceptedPhoto;
+  voice?: AcceptedVoice;
   questText: string;
   experienceText: string;
 }
@@ -17,7 +19,7 @@ export interface MemoryRequest {
  * the HTTP layer does, because it also owns the temporary upload.
  *
  * @param deps - Model, narrator, database, and clock.
- * @param input - Sanitized photo plus the two text fields.
+ * @param input - Sanitized photo plus optional voice note and the two text fields.
  * @returns The card returned to the client. Paths inside it are public media URLs.
  */
 export async function runMemoryPipeline(
@@ -58,6 +60,7 @@ export async function runMemoryPipeline(
     );
 
     const createdAt = deps.now();
+    const voiceUrl = input.voice ? mediaUrl(input.voice.relativePath) : undefined;
     const record: MemoryRecord = {
       photoPath: input.photo.relativePath,
       photoUrl: mediaUrl(input.photo.relativePath),
@@ -66,6 +69,7 @@ export async function runMemoryPipeline(
       reflectionText,
       reflectionAudioPath: speech.relativePath,
       reflectionAudioUrl: speech.audioUrl,
+      ...(input.voice ? { voicePath: input.voice.relativePath, voiceUrl } : {}),
       createdAt,
     };
 
@@ -78,6 +82,7 @@ export async function runMemoryPipeline(
       experienceText: record.experienceText,
       reflectionText: record.reflectionText,
       reflectionAudioUrl: record.reflectionAudioUrl,
+      ...(voiceUrl ? { voiceUrl } : {}),
       timestamp: createdAt.toISOString(),
     };
     return card;

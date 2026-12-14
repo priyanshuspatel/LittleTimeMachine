@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { formatCoordinates } from "../src/domain/coordinates";
+import { inspectAudio } from "../src/domain/audioInspection";
+import { validateImageFileMeta } from "../src/domain/imageFormats";
 import { inspectImage } from "../src/domain/imageInspection";
 import { estimateNarrationSeconds } from "../src/domain/narration";
 import { buildQuestPrompt, chooseQuestText, questFromTheirWords } from "../src/domain/quest";
@@ -152,9 +154,13 @@ describe("sameOriginMedia", () => {
 });
 
 describe("media paths", () => {
-  it("accepts generated photo and speech names", () => {
+  it("accepts generated photo, voice, and speech names", () => {
     assert.equal(
       isPublicMediaPath("/photos/11111111-1111-4111-8111-111111111111.png"),
+      true,
+    );
+    assert.equal(
+      isPublicMediaPath("/media/voices/11111111-1111-4111-8111-111111111111.webm"),
       true,
     );
     assert.equal(isPublicMediaPath(`/media/tts/${"ab".repeat(32)}.mp3`), true);
@@ -329,6 +335,58 @@ describe("estimateNarrationSeconds", () => {
 
   it("returns zero for blank text", () => {
     assert.equal(estimateNarrationSeconds("   "), 0);
+  });
+});
+
+describe("validateImageFileMeta", () => {
+  it("accepts JPEG, PNG, and WebP files", () => {
+    assert.deepEqual(validateImageFileMeta({ name: "leaf.jpg", type: "image/jpeg" }), { ok: true });
+    assert.deepEqual(validateImageFileMeta({ name: "leaf.png", type: "image/png" }), { ok: true });
+    assert.deepEqual(validateImageFileMeta({ name: "leaf.webp", type: "image/webp" }), { ok: true });
+    assert.deepEqual(validateImageFileMeta({ name: "leaf.jpeg", type: "" }), { ok: true });
+  });
+
+  it("rejects HEIC/HEIF and other unsupported formats", () => {
+    const heic = validateImageFileMeta({ name: "IMG_01.HEIC", type: "image/heic" });
+    assert.equal(heic.ok, false);
+    if (!heic.ok) assert.equal(heic.reason, "heic");
+
+    const heifNoMime = validateImageFileMeta({ name: "IMG_01.heif", type: "" });
+    assert.equal(heifNoMime.ok, false);
+    if (!heifNoMime.ok) assert.equal(heifNoMime.reason, "heic");
+
+    const gif = validateImageFileMeta({ name: "anim.gif", type: "image/gif" });
+    assert.equal(gif.ok, false);
+    if (!gif.ok) assert.equal(gif.reason, "unsupported");
+  });
+});
+
+describe("inspectAudio", () => {
+  it("accepts WebM, Ogg, WAV, M4A, and MP3 containers", () => {
+    const webm = inspectAudio(Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from("00000000")]));
+    assert.equal(webm.ok, true);
+    if (webm.ok) assert.equal(webm.extension, ".webm");
+
+    const ogg = inspectAudio(Buffer.from("OggS00000000"));
+    assert.equal(ogg.ok, true);
+    if (ogg.ok) assert.equal(ogg.extension, ".ogg");
+
+    const wav = inspectAudio(Buffer.from("RIFF0000WAVE"));
+    assert.equal(wav.ok, true);
+    if (wav.ok) assert.equal(wav.extension, ".wav");
+
+    const m4a = inspectAudio(Buffer.from("0000ftypM4A "));
+    assert.equal(m4a.ok, true);
+    if (m4a.ok) assert.equal(m4a.extension, ".m4a");
+
+    const mp3 = inspectAudio(Buffer.from("ID3000000000"));
+    assert.equal(mp3.ok, true);
+    if (mp3.ok) assert.equal(mp3.extension, ".mp3");
+  });
+
+  it("rejects HEIC ISOBMFF containers and arbitrary text", () => {
+    assert.deepEqual(inspectAudio(Buffer.from("0000ftypheic")), { ok: false, reason: "unknown" });
+    assert.deepEqual(inspectAudio(Buffer.from("<html>bad</html>")), { ok: false, reason: "unknown" });
   });
 });
 

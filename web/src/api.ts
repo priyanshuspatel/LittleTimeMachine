@@ -12,7 +12,18 @@ export interface MemoryCard {
   experienceText: string;
   reflectionText: string;
   reflectionAudioUrl: string;
+  voiceUrl?: string | null;
   timestamp: string;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
 }
 
 interface ErrorBody {
@@ -28,6 +39,55 @@ async function readError(response: Response): Promise<string> {
   } catch {
     return `Request failed (${response.status})`;
   }
+}
+
+export function voiceFilename(mimeType: string): string {
+  const normalized = mimeType.toLowerCase();
+  if (normalized.includes("ogg")) return "voice.ogg";
+  if (normalized.includes("mp4") || normalized.includes("m4a")) return "voice.m4a";
+  if (normalized.includes("wav")) return "voice.wav";
+  if (normalized.includes("mpeg") || normalized.includes("mp3")) return "voice.mp3";
+  return "voice.webm";
+}
+
+export async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== "undefined") {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          resolve(reader.result);
+        } else {
+          reject(new Error("Could not encode audio recording"));
+        }
+      };
+      reader.onerror = () => reject(new Error("Could not encode audio recording"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  const mime = blob.type || "audio/webm";
+  return `data:${mime};base64,${btoa(binary)}`;
+}
+
+export function buildMemoryFormData(input: {
+  photo: File;
+  questText: string;
+  experienceText: string;
+  voice?: Blob | null;
+}): FormData {
+  const body = new FormData();
+  body.append("photo", input.photo);
+  body.append("questText", input.questText);
+  body.append("experienceText", input.experienceText);
+  if (input.voice) {
+    body.append("voice", input.voice, voiceFilename(input.voice.type));
+  }
+  return body;
 }
 
 export async function checkBackendHealth(): Promise<boolean> {
@@ -66,7 +126,7 @@ export async function generateQuest(options?: {
   });
 
   if (!response.ok) {
-    throw new Error(await readError(response));
+    throw new ApiError(await readError(response), response.status);
   }
   return (await response.json()) as QuestResponse;
 }
@@ -75,28 +135,34 @@ export async function processMemory(input: {
   photo: File;
   questText: string;
   experienceText: string;
+  voice?: Blob | null;
   forceDemo?: boolean;
 }): Promise<MemoryCard> {
   if (input.forceDemo) {
     await new Promise((r) => setTimeout(r, 1200));
     const photoUrl = URL.createObjectURL(input.photo);
+    const voiceUrl = input.voice ? await blobToDataUrl(input.voice) : null;
     return {
       photoUrl,
       experienceText: input.experienceText,
       reflectionText: `Under the open sky, you paused long enough to genuinely witness this corner of the world. What felt ordinary transformed into a lasting anchor against the rush of the digital day. This moment is now safely kept in your living archives.`,
       reflectionAudioUrl: "",
+      voiceUrl,
       timestamp: new Date().toISOString(),
     };
   }
 
-  const body = new FormData();
-  body.append("photo", await normalizePhotoForUpload(input.photo));
-  body.append("questText", input.questText);
-  body.append("experienceText", input.experienceText);
+  const normalizedPhoto = await normalizePhotoForUpload(input.photo);
+  const body = buildMemoryFormData({
+    photo: normalizedPhoto,
+    questText: input.questText,
+    experienceText: input.experienceText,
+    voice: input.voice,
+  });
 
   const response = await fetch("/api/memory/process", { method: "POST", body });
   if (!response.ok) {
-    throw new Error(await readError(response));
+    throw new ApiError(await readError(response), response.status);
   }
   const payload = (await response.json()) as { success: true; memoryCard: MemoryCard };
   return payload.memoryCard;

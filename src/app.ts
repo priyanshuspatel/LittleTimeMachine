@@ -21,6 +21,10 @@ const MEDIA_TYPES: Record<string, string> = {
   ".png": "image/png",
   ".webp": "image/webp",
   ".mp3": "audio/mpeg",
+  ".webm": "audio/webm",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
 };
 
 /**

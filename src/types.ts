@@ -13,6 +13,7 @@ export interface MemoryCard {
   experienceText: string;
   reflectionText: string;
   reflectionAudioUrl: string;
+  voiceUrl?: string;
   timestamp: string;
 }
 
@@ -36,6 +37,8 @@ export interface MemoryRecord {
   reflectionText: string;
   reflectionAudioPath: string;
   reflectionAudioUrl: string;
+  voicePath?: string;
+  voiceUrl?: string;
   createdAt: Date;
 }
 

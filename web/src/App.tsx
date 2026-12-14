@@ -1,56 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { formatCoordinates } from "../../src/domain/coordinates";
+import { SUPPORTED_IMAGE_ACCEPT } from "../../src/domain/imageFormats";
 import { estimateNarrationSeconds } from "../../src/domain/narration";
+import { sharedAudioCoordinator, type AudioPlaybackHandle } from "./audioCoordinator";
 import { speakEntireText, type NarrationSession } from "./deviceSpeech";
+import { handlePhotoInputChange } from "./photoInput";
+import { loadWalks, persistWalks, type WalkMemory } from "./walkStorage";
 import {
+  ApiError,
   checkBackendHealth,
   generateQuest,
   processMemory,
   sameOriginMedia,
-  type MemoryCard,
 } from "./api";
 
 type Screen = "home" | "walk" | "camera" | "reflect" | "saving" | "book";
 
-interface WalkMemory extends MemoryCard {
-  id: string;
-  locationLabel: string | null;
-  voiceUrl: string | null;
-  title?: string;
-}
-
-const STORAGE_KEY = "memoryquest.walks";
-
 function revokeBlob(url: string | null | undefined): void {
   if (url?.startsWith("blob:")) {
     URL.revokeObjectURL(url);
-  }
-}
-
-function loadWalks(): WalkMemory[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as WalkMemory[];
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((entry) => typeof entry?.photoUrl === "string" && !entry.photoUrl.startsWith("blob:"))
-      .map((entry) => ({
-        ...entry,
-        voiceUrl: null,
-        reflectionAudioUrl: entry.reflectionAudioUrl?.startsWith("blob:") ? "" : entry.reflectionAudioUrl,
-      }));
-  } catch {
-    return [];
-  }
-}
-
-function persistWalks(walks: WalkMemory[]): void {
-  try {
-    const stored = walks.map((entry) => ({ ...entry, voiceUrl: null }));
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
-  } catch {
-    // Private mode and a full disk both reject the write. The session list still updates.
   }
 }
 
@@ -94,6 +62,8 @@ export function App() {
   // Photo & Reflection state
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [draftText, setDraftText] = useState("");
+  const [draftVoice, setDraftVoice] = useState<Blob | null>(null);
   const [walks, setWalks] = useState<WalkMemory[]>(() => loadWalks());
   const requestLock = useRef(false);
 
@@ -147,6 +117,8 @@ export function App() {
     }
     requestLock.current = true;
     setError(null);
+    setDraftText("");
+    setDraftVoice(null);
     setScreen("saving");
     revokeBlob(questAudio);
     try {
@@ -207,12 +179,12 @@ export function App() {
     setError(null);
     setScreen("saving");
     try {
-      const request = { photo, questText, experienceText };
+      const request = { photo, questText, experienceText, voice };
       let card;
       try {
         card = await processMemory({ ...request, forceDemo: demoMode });
       } catch (cause) {
-        if (demoMode) {
+        if (demoMode || (cause instanceof ApiError && cause.status >= 400 && cause.status < 500)) {
           throw cause;
         }
         card = await processMemory({ ...request, forceDemo: true });
@@ -224,9 +196,11 @@ export function App() {
         id: crypto.randomUUID(),
         locationLabel: locationLabel || locationHint || "Secret Spot",
         title: locationHint.trim() || "A kept thing",
-        voiceUrl: voice ? URL.createObjectURL(voice) : null,
+        voiceUrl: card.voiceUrl ? sameOriginMedia(card.voiceUrl) : null,
       });
       setPhoto(null);
+      setDraftText("");
+      setDraftVoice(null);
       setScreen("book");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not bind the memory into the archive");
@@ -335,6 +309,10 @@ export function App() {
           <ReflectScreen
             error={error}
             photoPreview={photoPreview}
+            text={draftText}
+            setText={setDraftText}
+            recordedVoice={draftVoice}
+            setRecordedVoice={setDraftVoice}
             onRetake={() => setScreen("camera")}
             onFinish={(text, voice) => void finishReflection(text, voice)}
           />
@@ -538,11 +516,22 @@ function WalkScreen({
   const audioRef = useRef<HTMLAudioElement>(null);
   const speechRef = useRef<NarrationSession | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const [duration, setDuration] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [spokenSeconds, setSpokenSeconds] = useState(0);
   const [outdoorSeconds, setOutdoorSeconds] = useState(0);
   const estimatedSeconds = estimateNarrationSeconds(questText);
+  const playbackHandleRef = useRef<AudioPlaybackHandle>({
+    stop: () => {
+      speechRef.current?.stop();
+      const audio = audioRef.current;
+      if (audio && !audio.paused) {
+        audio.pause();
+      }
+      setPlaying(false);
+    },
+  });
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -552,23 +541,45 @@ function WalkScreen({
   }, []);
 
   useEffect(() => {
+    const handle = playbackHandleRef.current;
+    return () => {
+      sharedAudioCoordinator.deactivate(handle);
+    };
+  }, []);
+
+  useEffect(() => {
     const audio = audioRef.current;
     if (!audio || !audioUrl) return;
-    audio.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+    setAudioError(null);
+    sharedAudioCoordinator.activate(playbackHandleRef.current);
+    audio
+      .play()
+      .then(() => setPlaying(true))
+      .catch(() => {
+        sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+        setPlaying(false);
+      });
   }, [audioUrl]);
 
   useEffect(() => {
     if (audioUrl) {
       return;
     }
+    setAudioError(null);
     setSpokenSeconds(0);
+    sharedAudioCoordinator.activate(playbackHandleRef.current);
     setPlaying(true);
     const session = speakEntireText(questText, {
       onend: () => {
+        sharedAudioCoordinator.deactivate(playbackHandleRef.current);
         setPlaying(false);
         setSpokenSeconds(estimateNarrationSeconds(questText));
       },
-      onerror: () => setPlaying(false),
+      onerror: () => {
+        sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+        setPlaying(false);
+        setAudioError("Unable to play spoken narration on this device.");
+      },
     });
     speechRef.current = session;
     const clock = window.setInterval(() => {
@@ -580,18 +591,22 @@ function WalkScreen({
       window.clearInterval(clock);
       session.stop();
       speechRef.current = null;
+      sharedAudioCoordinator.deactivate(playbackHandleRef.current);
     };
   }, [audioUrl, questText]);
 
   function togglePlay(): void {
+    setAudioError(null);
     const speech = speechRef.current;
     if (!audioUrl && speech) {
       if (speech.isActive()) {
         speech.pause();
+        sharedAudioCoordinator.deactivate(playbackHandleRef.current);
         setPlaying(false);
         return;
       }
       const restarting = !speech.isPaused();
+      sharedAudioCoordinator.activate(playbackHandleRef.current);
       speech.resume();
       if (restarting) {
         setSpokenSeconds(0);
@@ -602,9 +617,20 @@ function WalkScreen({
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
-      audio.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+      sharedAudioCoordinator.activate(playbackHandleRef.current);
+      audio
+        .play()
+        .then(() => setPlaying(true))
+        .catch((err) => {
+          sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+          setPlaying(false);
+          if (!(err instanceof DOMException && err.name === "AbortError")) {
+            setAudioError("Unable to play narration audio.");
+          }
+        });
     } else {
       audio.pause();
+      sharedAudioCoordinator.deactivate(playbackHandleRef.current);
       setPlaying(false);
     }
   }
@@ -708,10 +734,27 @@ function WalkScreen({
             preload="auto"
             onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
             onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-            onEnded={() => setPlaying(false)}
+            onEnded={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+            }}
             onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
+            onPause={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+            }}
+            onError={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+              setAudioError("Unable to load narration audio.");
+            }}
           />
+        )}
+
+        {audioError && (
+          <p role="alert" className="text-xs font-sans text-[#fca5a5]">
+            {audioError}
+          </p>
         )}
 
         {shownDuration > 0 && (
@@ -945,14 +988,11 @@ function CameraScreen({
         <input
           ref={fileRef}
           type="file"
-          accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
+          accept={SUPPORTED_IMAGE_ACCEPT}
           capture="environment"
           className="hidden"
           onChange={(event) => {
-            const file = event.target.files?.[0];
-            if (file) {
-              onPhoto(file);
-            }
+            handlePhotoInputChange(event.currentTarget, onPhoto, onError);
           }}
         />
       </div>
@@ -967,18 +1007,24 @@ function CameraScreen({
 function ReflectScreen({
   error,
   photoPreview,
+  text,
+  setText,
+  recordedVoice,
+  setRecordedVoice,
   onRetake,
   onFinish,
 }: {
   error: string | null;
   photoPreview: string | null;
+  text: string;
+  setText: Dispatch<SetStateAction<string>>;
+  recordedVoice: Blob | null;
+  setRecordedVoice: Dispatch<SetStateAction<Blob | null>>;
   onRetake: () => void;
   onFinish: (text: string, voice: Blob | null) => void;
 }) {
-  const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
-  const [recordedVoice, setRecordedVoice] = useState<Blob | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -1274,7 +1320,7 @@ function BookScreen({
   const openWalk = filtered.find((w) => w.id === openWalkId) ?? null;
 
   return (
-    <section className="fixed inset-0 z-40 flex flex-col bg-[#120c08] px-5 py-4 sm:px-8 sm:py-5">
+    <section className="fixed inset-0 z-40 flex flex-col bg-[#120c08] px-4 py-4 sm:px-8 sm:py-5">
       <div className="mb-3 flex shrink-0 flex-col gap-1 sm:mb-4">
         <h1 className="text-center font-script text-[2.35rem] leading-none text-[#f0d7a2] drop-shadow-[0_2px_0_rgba(80,48,18,0.45)] sm:text-6xl">
           Memories Library
@@ -1305,7 +1351,7 @@ function BookScreen({
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-3 grid-rows-2 gap-3 sm:gap-4">
+      <div className="grid min-h-0 flex-1 grid-cols-1 min-[400px]:grid-cols-2 md:grid-cols-3 auto-rows-[minmax(12.5rem,auto)] md:grid-rows-[repeat(2,minmax(12rem,1fr))] gap-3 sm:gap-4 overflow-y-auto">
         {slots.map((walk, index) =>
           walk ? (
             <FilledDiarySlot
@@ -1384,7 +1430,7 @@ function FilledDiarySlot({
     <button
       type="button"
       onClick={onClick}
-      className="flex h-full w-full flex-col overflow-hidden rounded-2xl border-[3px] border-[#c4a15a] bg-[#f6eedb] text-left shadow-[0_8px_18px_rgba(0,0,0,0.35)] hover:brightness-105 active:scale-[0.99] transition group focus-visible:outline-2 focus-visible:outline-[#d4af37]"
+      className="flex h-full w-full min-w-0 flex-col overflow-hidden rounded-2xl border-[3px] border-[#c4a15a] bg-[#f6eedb] text-left shadow-[0_8px_18px_rgba(0,0,0,0.35)] hover:brightness-105 active:scale-[0.99] transition group focus-visible:outline-2 focus-visible:outline-[#d4af37]"
       aria-label={`${title}. ${walk.experienceText}`}
     >
       <div className="relative min-h-0 flex-1">
@@ -1398,11 +1444,11 @@ function FilledDiarySlot({
         </span>
       </div>
 
-      <div className="shrink-0 border-t border-[#d8c5a2] px-2 py-2 sm:px-3 sm:py-2.5">
+      <div className="min-w-0 shrink-0 border-t border-[#d8c5a2] px-2.5 py-2 sm:px-3 sm:py-2.5">
         <p className="truncate font-display text-[11px] font-bold uppercase tracking-wide text-[#7a5b43] sm:text-xs">
           {title}
         </p>
-        <p className="mt-0.5 line-clamp-2 font-serif text-[11px] leading-snug text-[#1f130b] sm:text-sm">
+        <p className="mt-0.5 line-clamp-2 break-words font-serif text-xs leading-snug text-[#1f130b] sm:text-sm">
           {walk.experienceText}
         </p>
       </div>
@@ -1426,7 +1472,7 @@ function EmptyDiarySlot({
     <button
       type="button"
       onClick={onStart}
-      className="relative flex h-full w-full flex-col items-center justify-center rounded-2xl border-[3px] border-[#8a7048] bg-[#f5edd9]/[0.04] shadow-[0_8px_18px_rgba(0,0,0,0.28)] hover:bg-[#d4af37]/5 transition group"
+      className="relative flex h-full w-full min-w-0 flex-col items-center justify-center rounded-2xl border-[3px] border-[#8a7048] bg-[#f5edd9]/[0.04] shadow-[0_8px_18px_rgba(0,0,0,0.28)] hover:bg-[#d4af37]/5 transition group"
       aria-label={`Empty diary slot ${slotNum}. Start a walk to fill it.`}
     >
       {/* Faint ruled horizontal lines to look like blank diary page */}
@@ -1600,61 +1646,130 @@ function AudioPlayerChip({
   const audioRef = useRef<HTMLAudioElement>(null);
   const speechRef = useRef<NarrationSession | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
+  const playbackHandleRef = useRef<AudioPlaybackHandle>({
+    stop: () => {
+      speechRef.current?.stop();
+      const audio = audioRef.current;
+      if (audio && !audio.paused) {
+        audio.pause();
+      }
+      setPlaying(false);
+    },
+  });
 
-  useEffect(() => () => speechRef.current?.stop(), []);
+  useEffect(() => {
+    setPlaying(false);
+    setPlaybackError(null);
+  }, [src, transcript]);
+
+  useEffect(() => {
+    const handle = playbackHandleRef.current;
+    return () => {
+      speechRef.current?.stop();
+      const audio = audioRef.current;
+      if (audio && !audio.paused) {
+        audio.pause();
+      }
+      sharedAudioCoordinator.deactivate(handle);
+    };
+  }, []);
 
   function toggle(): void {
+    setPlaybackError(null);
+    const handle = playbackHandleRef.current;
+
     if (!src && transcript) {
       const speech = speechRef.current;
       if (speech?.isActive()) {
         speech.pause();
+        sharedAudioCoordinator.deactivate(handle);
         setPlaying(false);
         return;
       }
       if (speech?.isPaused()) {
+        sharedAudioCoordinator.activate(handle);
         speech.resume();
         setPlaying(true);
         return;
       }
       speech?.stop();
+      sharedAudioCoordinator.activate(handle);
       speechRef.current = speakEntireText(transcript, {
-        onend: () => setPlaying(false),
-        onerror: () => setPlaying(false),
+        onend: () => {
+          sharedAudioCoordinator.deactivate(handle);
+          setPlaying(false);
+        },
+        onerror: () => {
+          sharedAudioCoordinator.deactivate(handle);
+          setPlaying(false);
+          setPlaybackError(`Could not play ${label}.`);
+        },
       });
       setPlaying(true);
       return;
     }
+
     const audio = audioRef.current;
     if (!audio) return;
     if (audio.paused) {
-      audio.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+      sharedAudioCoordinator.activate(handle);
+      audio
+        .play()
+        .then(() => setPlaying(true))
+        .catch((err) => {
+          sharedAudioCoordinator.deactivate(handle);
+          setPlaying(false);
+          if (!(err instanceof DOMException && err.name === "AbortError")) {
+            setPlaybackError(`Could not play ${label}.`);
+          }
+        });
     } else {
       audio.pause();
+      sharedAudioCoordinator.deactivate(handle);
       setPlaying(false);
     }
   }
 
   return (
-    <button
-      type="button"
-      onClick={toggle}
-      className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-sans font-bold border transition ${
-        playing
-          ? "bg-[#28180f] text-[#f5ecd4] border-[#d4af37] shadow-md"
-          : "bg-[#e2d2b5] text-[#3d2719] border-[#c4b090] hover:bg-[#d8c5a2]"
-      }`}
-    >
-      <span>{icon}</span>
-      <span>{playing ? "Pause" : "Play"} {label}</span>
-      {src ? (
-        <audio
-          ref={audioRef}
-          src={src}
-          preload="none"
-          onEnded={() => setPlaying(false)}
-          onPause={() => setPlaying(false)}
-        />
+    <div className="inline-flex flex-col items-start gap-1">
+      <button
+        type="button"
+        onClick={toggle}
+        className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-sans font-bold border transition ${
+          playing
+            ? "bg-[#28180f] text-[#f5ecd4] border-[#d4af37] shadow-md"
+            : "bg-[#e2d2b5] text-[#3d2719] border-[#c4b090] hover:bg-[#d8c5a2]"
+        }`}
+      >
+        <span>{icon}</span>
+        <span>{playing ? "Pause" : "Play"} {label}</span>
+        {src ? (
+          <audio
+            ref={audioRef}
+            src={src}
+            preload="none"
+            onEnded={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+            }}
+            onPause={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+            }}
+            onError={() => {
+              sharedAudioCoordinator.deactivate(playbackHandleRef.current);
+              setPlaying(false);
+              setPlaybackError(`Could not load ${label}.`);
+            }}
+          />
+        ) : null}
+      </button>
+      {playbackError ? (
+        <p role="alert" className="text-[11px] font-sans font-medium text-[#9e3325]">
+          {playbackError}
+        </p>
       ) : null}
-    </button>
+    </div>
   );
 }

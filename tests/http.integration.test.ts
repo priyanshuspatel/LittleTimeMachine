@@ -224,4 +224,43 @@ describe("HTTP API", () => {
       assert.equal(responses.every((response) => response.status === 200), true);
     });
   });
+
+  it("persists an optional voice note alongside the memory and rejects unsupported audio", async () => {
+    const { app, memories } = testApp();
+    const webmBytes = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.from("webm-voice-note")]);
+
+    await withServer(app, async (base) => {
+      const form = new FormData();
+      form.append("photo", new File([ONE_PIXEL_PNG], "leaf.png", { type: "image/png" }), "leaf.png");
+      form.append("voice", new File([webmBytes], "voice.webm", { type: "audio/webm" }), "voice.webm");
+      form.append("questText", "Find the shaded bench under the elm.");
+      form.append("experienceText", "Recorded a short note by the creek.");
+
+      const response = await fetch(`${base}/api/memory/process`, { method: "POST", body: form });
+      const body = (await response.json()) as {
+        success: true;
+        memoryCard: { voiceUrl?: string };
+      };
+      assert.equal(response.status, 201);
+      assert.match(body.memoryCard.voiceUrl ?? "", /\/media\/voices\/[0-9a-f-]{36}\.webm$/);
+      assert.match(memories.saved[0].voicePath ?? "", /^voices\/[0-9a-f-]{36}\.webm$/);
+
+      const voicePath = new URL(body.memoryCard.voiceUrl ?? "").pathname;
+      const fetched = await fetch(`${base}${voicePath}`);
+      assert.equal(fetched.status, 200);
+      assert.equal(fetched.headers.get("content-type"), "audio/webm");
+      assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), webmBytes);
+
+      const badVoice = new FormData();
+      badVoice.append("photo", new File([ONE_PIXEL_PNG], "leaf.png", { type: "image/png" }), "leaf.png");
+      badVoice.append("voice", new File([Buffer.from("not-audio-bytes")], "bad.webm", { type: "audio/webm" }), "bad.webm");
+      badVoice.append("questText", "Find the shaded bench under the elm.");
+      badVoice.append("experienceText", "Tried an invalid audio file.");
+
+      const badResponse = await fetch(`${base}/api/memory/process`, { method: "POST", body: badVoice });
+      const badBody = (await badResponse.json()) as { code: string };
+      assert.equal(badResponse.status, 415);
+      assert.equal(badBody.code, "UNSUPPORTED_VOICE");
+    });
+  });
 });

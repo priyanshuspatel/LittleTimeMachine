@@ -7,6 +7,7 @@ import { asyncHandler, experienceTextSchema, questTextSchema } from "../http";
 import type { AppDependencies } from "../ports";
 import { runMemoryPipeline } from "../pipelines/memoryPipeline";
 import { acceptUploadedPhoto } from "../services/photoUpload";
+import { acceptUploadedVoice } from "../services/voiceUpload";
 import { photoDir } from "../storage";
 import type { ProcessMemoryResponse } from "../types";
 
@@ -49,16 +50,22 @@ export function createMemoryRouter(deps: AppDependencies): Router {
         callback(null, extensionIgnoredName());
       },
     }),
-    limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 8, fieldSize: 32 * 1024 },
+    limits: { fileSize: 10 * 1024 * 1024, files: 2, fields: 8, fieldSize: 32 * 1024 },
   });
 
   const router = Router();
   router.post(
     "/process",
-    upload.single("photo"),
+    upload.fields([
+      { name: "photo", maxCount: 1 },
+      { name: "voice", maxCount: 1 },
+    ]),
     asyncHandler(async (req, res) => {
-      const uploadedPhoto = req.file;
-      let storedPath: string | undefined;
+      const files = req.files as Record<string, Express.Multer.File[]> | undefined;
+      const uploadedPhoto = files?.photo?.[0];
+      const uploadedVoice = files?.voice?.[0];
+      let storedPhotoPath: string | undefined;
+      let storedVoicePath: string | undefined;
       try {
         if (!uploadedPhoto) {
           throw new AppError(400, "PHOTO_REQUIRED", "A JPEG, PNG, or WebP photo is required");
@@ -76,14 +83,20 @@ export function createMemoryRouter(deps: AppDependencies): Router {
           "Describe your experience in 1 to 2000 characters",
         );
         const photo = await acceptUploadedPhoto(uploadedPhoto, deps.createId);
-        storedPath = photo.absolutePath;
-        const memoryCard = await runMemoryPipeline(deps, { photo, questText, experienceText });
+        storedPhotoPath = photo.absolutePath;
+        const voice = await acceptUploadedVoice(uploadedVoice, deps.createId);
+        storedVoicePath = voice?.absolutePath;
+        const memoryCard = await runMemoryPipeline(deps, { photo, voice, questText, experienceText });
         const body: ProcessMemoryResponse = { success: true, memoryCard };
         res.status(201).json(body);
       } catch (error) {
         await removeQuietly(uploadedPhoto?.path);
-        if (storedPath && storedPath !== uploadedPhoto?.path) {
-          await removeQuietly(storedPath);
+        await removeQuietly(uploadedVoice?.path);
+        if (storedPhotoPath && storedPhotoPath !== uploadedPhoto?.path) {
+          await removeQuietly(storedPhotoPath);
+        }
+        if (storedVoicePath && storedVoicePath !== uploadedVoice?.path) {
+          await removeQuietly(storedVoicePath);
         }
         throw error;
       }

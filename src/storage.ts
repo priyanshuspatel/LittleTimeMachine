@@ -16,8 +16,12 @@ export function ttsDir(): string {
   return path.join(root, "tts");
 }
 
+export function voiceDir(): string {
+  return path.join(root, "voices");
+}
+
 export function ensureUploadDirs(): void {
-  for (const directory of [photoDir(), ttsDir()]) {
+  for (const directory of [photoDir(), ttsDir(), voiceDir()]) {
     mkdirSync(directory, { recursive: true });
   }
 }

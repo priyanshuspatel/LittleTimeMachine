@@ -1,10 +1,12 @@
+import type { ImageMimeType } from "./imageFormats";
+
+export type { ImageMimeType };
+
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_METADATA = new Set(["tEXt", "zTXt", "iTXt", "eXIf", "tIME"]);
 const WEBP_METADATA = new Set(["EXIF", "XMP "]);
 const MAX_EDGE = 16_384;
 const MAX_PIXELS = 80_000_000;
-
-export type ImageMimeType = "image/jpeg" | "image/png" | "image/webp";
 
 export interface InspectedImage {
   ok: true;
